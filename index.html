@@ -1,0 +1,374 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+    <title>Stable Interactive PDF Viewer</title>
+    
+    <!-- Load PDF.js Core -->
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js"></script>
+
+    <style>
+        body {
+            margin: 0;
+            padding: 0;
+            width: 100vw;
+            height: 100vh;
+            overflow: hidden; 
+            background-color: #323639; 
+            display: flex;
+            touch-action: none; 
+        }
+
+        #toolbar {
+            position: absolute;
+            left: 20px;
+            top: 50%;
+            transform: translateY(-50%);
+            z-index: 100;
+            background-color: #f1f3f4;
+            padding: 15px 10px;
+            border-radius: 12px;
+            box-shadow: 0px 4px 15px rgba(0,0,0,0.5);
+            display: flex;
+            flex-direction: column;
+            gap: 15px;
+            cursor: move; 
+            user-select: none; 
+            touch-action: none;
+        }
+
+        .tool-btn {
+            background-color: white;
+            border: 1px solid #ccc;
+            border-radius: 8px;
+            width: 45px;
+            height: 45px;
+            font-size: 20px;
+            cursor: pointer;
+            display: flex;
+            justify-content: center;
+            align-items: center;
+            transition: 0.2s;
+            box-shadow: 0px 2px 5px rgba(0,0,0,0.1);
+        }
+
+        .tool-btn:hover { background-color: #e4e5e6; }
+        .tool-btn.active { background-color: #4CAF50; color: white; border-color: #4CAF50; }
+
+        .icon-4way {
+            width: 24px;
+            height: 24px;
+            stroke: currentColor;
+            stroke-width: 2;
+            fill: none;
+            stroke-linecap: round;
+            stroke-linejoin: round;
+        }
+
+        @media (max-width: 768px) {
+            #toolbar {
+                padding: 10px 8px;
+                gap: 10px;
+                left: 10px; 
+            }
+            .tool-btn { width: 40px; height: 40px; }
+            .icon-4way { width: 20px; height: 20px; }
+        }
+
+        #viewer-wrapper {
+            position: relative;
+            width: 100%;
+            height: 100%;
+            display: flex;
+            overflow: auto; 
+            scrollbar-width: none; 
+            -ms-overflow-style: none;
+        }
+        #viewer-wrapper::-webkit-scrollbar { display: none; }
+
+        #page-container {
+            position: relative;
+            margin: auto; 
+            box-shadow: 0px 4px 20px rgba(0,0,0,0.6);
+        }
+
+        canvas { display: block; }
+        #annotation-layer { position: absolute; top: 0; left: 0; width: 100%; height: 100%; }
+        .pdf-link { position: absolute; cursor: pointer; }
+
+        .pan-mode { cursor: move !important; }
+        .pan-mode:active { cursor: grabbing !important; }
+        .pan-mode #annotation-layer { pointer-events: none; }
+    </style>
+</head>
+<body>
+
+    <div id="toolbar">
+        <button class="tool-btn" id="btn-zoom-in" title="Zoom In">➕</button>
+        <button class="tool-btn" id="btn-zoom-out" title="Zoom Out">➖</button>
+        <button class="tool-btn" id="btn-pan" title="Pan Tool">
+            <svg class="icon-4way" viewBox="0 0 24 24">
+                <polyline points="5 9 2 12 5 15"></polyline>
+                <polyline points="9 5 12 2 15 5"></polyline>
+                <polyline points="19 9 22 12 19 15"></polyline>
+                <polyline points="9 19 12 22 15 19"></polyline>
+                <line x1="2" y1="12" x2="22" y2="12"></line>
+                <line x1="12" y1="2" x2="12" y2="22"></line>
+            </svg>
+        </button>
+    </div>
+
+    <div id="viewer-wrapper">
+        <div id="page-container">
+            <canvas id="pdf-canvas"></canvas>
+            <div id="annotation-layer"></div>
+        </div>
+    </div>
+
+    <script>
+        const url = 'document.pdf'; // MUST BE LOCAL FILE
+        pdfjsLib.GlobalWorkerOptions.workerSrc = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js';
+
+        let pdfDoc = null;
+        let currentPageNum = 1;
+        let currentScale = 1;
+        let isPanMode = false;
+        let userHasZoomed = false; 
+        
+        // Anti-glitch tracking variables
+        let isRendering = false;
+        let pendingRenderPage = null;
+        let pendingRenderScale = null;
+
+        const wrapper = document.getElementById('viewer-wrapper');
+        const btnPan = document.getElementById('btn-pan');
+
+        // --- STABILIZED RENDER LOGIC ---
+        async function renderPage(pageNum, scaleOverride = null) {
+            // Prevent overlapping render glitches by queueing requests
+            if (isRendering) {
+                pendingRenderPage = pageNum;
+                pendingRenderScale = scaleOverride;
+                return;
+            }
+
+            isRendering = true;
+            currentPageNum = pageNum;
+            
+            try {
+                const page = await pdfDoc.getPage(pageNum);
+                const canvas = document.getElementById('pdf-canvas');
+                const ctx = canvas.getContext('2d');
+                const annotationLayer = document.getElementById('annotation-layer');
+                const pageContainer = document.getElementById('page-container');
+
+                const viewportUnscaled = page.getViewport({ scale: 1 });
+
+                if (!scaleOverride) {
+                    // Use Math.max to prevent values from ever dropping below 0 and flipping the document
+                    const availableWidth = Math.max(100, wrapper.clientWidth - 40); 
+                    const availableHeight = Math.max(100, wrapper.clientHeight - 40);
+                    let calcScale = Math.min(availableWidth / viewportUnscaled.width, availableHeight / viewportUnscaled.height);
+                    
+                    currentScale = Math.max(0.2, calcScale); // Absolute hard limit of 20% zoom
+                    userHasZoomed = false;
+                } else {
+                    currentScale = Math.max(0.2, scaleOverride); // Absolute hard limit of 20% zoom
+                    userHasZoomed = true;
+                }
+
+                const viewport = page.getViewport({ scale: currentScale });
+
+                canvas.width = viewport.width;
+                canvas.height = viewport.height;
+                pageContainer.style.width = `${viewport.width}px`;
+                pageContainer.style.height = `${viewport.height}px`;
+
+                await page.render({ canvasContext: ctx, viewport: viewport }).promise;
+                annotationLayer.innerHTML = ''; 
+
+                const annotations = await page.getAnnotations();
+                
+                annotations.forEach(async (anno) => {
+                    if (anno.subtype === 'Link') {
+                        const rect = viewport.convertToViewportRectangle(anno.rect);
+                        const [x1, y1, x2, y2] = rect;
+                        
+                        const linkEl = document.createElement('a');
+                        linkEl.className = 'pdf-link';
+                        linkEl.style.left = `${Math.min(x1, x2)}px`;
+                        linkEl.style.top = `${Math.min(y1, y2)}px`;
+                        linkEl.style.width = `${Math.abs(x1 - x2)}px`;
+                        linkEl.style.height = `${Math.abs(y1 - y2)}px`;
+
+                        if (anno.url) {
+                            linkEl.href = anno.url;
+                            linkEl.target = '_blank';
+                        } else if (anno.dest) {
+                            linkEl.onclick = async (e) => {
+                                e.preventDefault();
+                                let dest = anno.dest;
+                                if (typeof dest === 'string') dest = await pdfDoc.getDestination(dest);
+                                if (dest) {
+                                    const pageIndex = await pdfDoc.getPageIndex(dest[0]);
+                                    renderPage(pageIndex + 1, null);
+                                }
+                            };
+                        }
+                        annotationLayer.appendChild(linkEl);
+                    }
+                });
+            } catch (error) {
+                console.error("Render Error:", error);
+            }
+
+            // Release render lock and check if another render was requested while we were busy
+            isRendering = false;
+            if (pendingRenderPage !== null) {
+                const next_pageNum = pendingRenderPage;
+                const next_scaleOverride = pendingRenderScale;
+                pendingRenderPage = null;
+                pendingRenderScale = null;
+                renderPage(next_pageNum, next_scaleOverride);
+            }
+        }
+
+        // --- STABILIZED RESPONSIVE RESIZE (DEBOUNCED) ---
+        let resizeTimeout;
+        window.addEventListener('resize', () => {
+            // Clears the timeout so it doesn't render until you stop dragging the window size
+            clearTimeout(resizeTimeout);
+            resizeTimeout = setTimeout(() => {
+                if (pdfDoc) {
+                    renderPage(currentPageNum, userHasZoomed ? currentScale : null);
+                }
+            }, 250); // Waits 250ms after the last movement before redrawing
+        });
+
+        // --- ZOOM CONTROLS ---
+        document.getElementById('btn-zoom-in').addEventListener('click', () => {
+            if (pdfDoc) renderPage(currentPageNum, currentScale * 1.25);
+        });
+
+        document.getElementById('btn-zoom-out').addEventListener('click', () => {
+            if (pdfDoc) renderPage(currentPageNum, currentScale * 0.8);
+        });
+
+        // --- DRAGGABLE TOOLBAR LOGIC ---
+        const toolbar = document.getElementById('toolbar');
+        let isDraggingToolbar = false;
+        let tStartX, tStartY, tInitialX, tInitialY;
+
+        function startToolbarDrag(e) {
+            if (e.target.closest('.tool-btn')) return; 
+            isDraggingToolbar = true;
+            const clientX = e.type.includes('mouse') ? e.clientX : e.touches[0].clientX;
+            const clientY = e.type.includes('mouse') ? e.clientY : e.touches[0].clientY;
+            
+            tStartX = clientX;
+            tStartY = clientY;
+            
+            const rect = toolbar.getBoundingClientRect();
+            tInitialX = rect.left;
+            tInitialY = rect.top;
+            
+            toolbar.style.transform = 'none'; 
+            toolbar.style.left = tInitialX + 'px';
+            toolbar.style.top = tInitialY + 'px';
+            
+            if (e.cancelable) e.preventDefault();
+        }
+
+        function doToolbarDrag(e) {
+            if (!isDraggingToolbar) return;
+            if (e.cancelable) e.preventDefault();
+            const clientX = e.type.includes('mouse') ? e.clientX : e.touches[0].clientX;
+            const clientY = e.type.includes('mouse') ? e.clientY : e.touches[0].clientY;
+            
+            const dx = clientX - tStartX;
+            const dy = clientY - tStartY;
+            
+            toolbar.style.left = (tInitialX + dx) + 'px';
+            toolbar.style.top = (tInitialY + dy) + 'px';
+        }
+
+        function stopToolbarDrag() {
+            isDraggingToolbar = false;
+        }
+
+        toolbar.addEventListener('mousedown', startToolbarDrag);
+        document.addEventListener('mousemove', doToolbarDrag);
+        document.addEventListener('mouseup', stopToolbarDrag);
+        
+        toolbar.addEventListener('touchstart', startToolbarDrag, { passive: false });
+        document.addEventListener('touchmove', doToolbarDrag, { passive: false });
+        document.addEventListener('touchend', stopToolbarDrag);
+
+        // --- DOCUMENT PANNING LOGIC ---
+        btnPan.addEventListener('click', () => {
+            isPanMode = !isPanMode;
+            if (isPanMode) {
+                btnPan.classList.add('active');
+                wrapper.classList.add('pan-mode');
+            } else {
+                btnPan.classList.remove('active');
+                wrapper.classList.remove('pan-mode');
+            }
+        });
+
+        let isDraggingDoc = false;
+        let docStartX, docStartY, scrollLeft, scrollTop;
+
+        function startDocPan(e) {
+            if (!isPanMode) return;
+            isDraggingDoc = true;
+            const clientX = e.type.includes('mouse') ? e.pageX : e.touches[0].pageX;
+            const clientY = e.type.includes('mouse') ? e.pageY : e.touches[0].pageY;
+            
+            docStartX = clientX - wrapper.offsetLeft;
+            docStartY = clientY - wrapper.offsetTop;
+            scrollLeft = wrapper.scrollLeft;
+            scrollTop = wrapper.scrollTop;
+        }
+
+        function doDocPan(e) {
+            if (!isDraggingDoc || !isPanMode) return;
+            if (e.cancelable) e.preventDefault(); 
+            const clientX = e.type.includes('mouse') ? e.pageX : e.touches[0].pageX;
+            const clientY = e.type.includes('mouse') ? e.pageY : e.touches[0].pageY;
+            
+            const x = clientX - wrapper.offsetLeft;
+            const y = clientY - wrapper.offsetTop;
+            const walkX = (x - docStartX); 
+            const walkY = (y - docStartY);
+            
+            wrapper.scrollLeft = scrollLeft - walkX;
+            wrapper.scrollTop = scrollTop - walkY;
+        }
+
+        function stopDocPan() {
+            isDraggingDoc = false;
+        }
+
+        wrapper.addEventListener('mousedown', startDocPan);
+        wrapper.addEventListener('mousemove', doDocPan);
+        wrapper.addEventListener('mouseup', stopDocPan);
+        wrapper.addEventListener('mouseleave', stopDocPan);
+
+        wrapper.addEventListener('touchstart', startDocPan, { passive: false });
+        wrapper.addEventListener('touchmove', doDocPan, { passive: false });
+        wrapper.addEventListener('touchend', stopDocPan);
+
+        // --- INITIALIZE DOCUMENT ---
+        pdfjsLib.getDocument(url).promise.then(pdf => {
+            pdfDoc = pdf;
+            renderPage(1, null);
+        }).catch(err => {
+            console.error("Error loading PDF.", err);
+            wrapper.innerHTML = `<p style="color:red; margin:auto;">Error Loading PDF.</p>`;
+        });
+    </script>
+
+</body>
+</html>
